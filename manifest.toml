@@ -1,0 +1,12 @@
+# Keyboard Bridge: the Tab5 and its keyboard type into a paired computer or
+# phone as a Bluetooth LE keyboard (HID over GATT). Built-in (M6).
+id          = "com.tab5os.kbdbridge"
+name        = "Keyboard Bridge"
+version     = "1.0.0"
+entry       = "main.lua"
+memory_mb   = 1
+permissions = ["system", "power.lock"]
+
+[[commands]]
+id    = "selfcheck"
+title = "Self-check"
