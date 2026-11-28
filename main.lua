@@ -7,8 +7,9 @@ local ui     = require "tb.ui"
 local bridge = require "tb.bridge"
 local power  = require "tb.power"
 local timer  = require "tb.timer"
+local ble    = require "tb.ble"     -- M8: pointer, media keys, macros, hosts (the bridge's HID device)
 
-local s = ui.state{ state = "", detail = "", echo = "" }
+local s = ui.state{ state = "", detail = "", echo = "", hosts = "" }
 local locks = {}
 local echo = {}
 local win
@@ -36,6 +37,12 @@ local function refresh()
   s.detail = string.format("Keys sent %d · reports %d · dropped %d%s%s", b.keys, b.reports, b.dropped,
     b.boot_protocol and " · boot protocol" or "", (b.leds & 2) ~= 0 and " · Caps Lock on the host" or "")
   win:find("toggle"):set_text(b.on and "Stop" or "Start")
+  if b.on then
+    local ok, t = pcall(hosts_text)
+    if ok then s.hosts = t end
+  else
+    s.hosts = ""
+  end
   return b
 end
 
@@ -60,6 +67,61 @@ local function on_key(_, key, text)
   s.echo = "Not sent (no host connected): " .. table.concat(echo)
 end
 
+-- M8: the pointer, media keys, macros and hosts: the rest of the bridge's
+-- HID device (tb.bridge starts it; a built-in app may drive it through tb.ble).
+local hdev = ble.hid_device()
+local function connected() local b = bridge.status() return b.connected and b.encrypted end
+local MACRO_FILE = "data:/macros.txt"
+local macros = {}
+
+local function load_macros()
+  local fs = require "tb.fs"
+  local ok, text = pcall(fs.read, MACRO_FILE)
+  macros = {}
+  if ok and text then
+    for line in text:gmatch("[^\n]+") do macros[#macros + 1] = line end
+  end
+  if #macros == 0 then macros = { "Hello from the Tab5 Keyboard Bridge" } end
+end
+
+local function save_macros()
+  pcall(require("tb.fs").write, MACRO_FILE, table.concat(macros, "\n") .. "\n")
+end
+
+local function play(text)
+  if not connected() then s.echo = "Macro: no host connected" return end
+  -- "\n" in a macro line is Enter.
+  local ok, err = hdev:type((text:gsub("\\n", "\n")))
+  s.echo = ok and ("Playing: " .. text) or ("Macro: " .. tostring(err))
+end
+
+-- Tap-pad: a tap moves the pointer toward the tap; farther from the centre moves farther.
+local function pad_press(c, x, y)
+  if not connected() then s.echo = "Pointer: no host connected" return end
+  local w, h = c:size()
+  hdev:move(math.floor((x - w / 2) * 0.6), math.floor((y - h / 2) * 0.6))
+end
+
+local function pad_draw(c, w, h)
+  c:clear("surface")
+  c:rect(1, 1, w - 2, h - 2, "border", 1, 8)
+  c:line(w / 2 - 10, h / 2, w / 2 + 10, h / 2, "dim", 1)
+  c:line(w / 2, h / 2 - 10, w / 2, h / 2 + 10, "dim", 1)
+  c:text(w / 2, 12, "Tap to move the pointer", "dim", "small", "ct")
+end
+
+local function hosts_text()
+  local hs = hdev:hosts() or {}
+  if #hs == 0 then return "Hosts: none paired yet" end
+  local t = {}
+  for _, h in ipairs(hs) do
+    t[#t + 1] = string.format("%d %s%s%s", h.index + 1, h.addr, h.connected and " (connected)" or "", h.selected and " *" or "")
+  end
+  return "Hosts: " .. table.concat(t, ", ")
+end
+
+load_macros()
+
 win = ui.window{ title = "Keyboard Bridge",
   ui.split{ ratio = 0.36,
     ui.column{ grow = 1,
@@ -78,6 +140,38 @@ win = ui.window{ title = "Keyboard Bridge",
     ui.column{ grow = 1,
       ui.keys{ id = "keys", "Typing area: keys typed here go to the paired computer", grow = 1, on_key = on_key },
       ui.text{ s.bind.echo, style = "small", wrap = true },
+      ui.canvas{ id = "pad", height = 30, on_draw = pad_draw, on_press = pad_press },
+      ui.row{
+        ui.button{ "Click", on_press = function() if connected() then hdev:click("left") end end },
+        ui.button{ "Right click", on_press = function() if connected() then hdev:click("right") end end },
+        ui.button{ "Scroll up", on_press = function() if connected() then hdev:scroll(3) end end },
+        ui.button{ "Scroll down", on_press = function() if connected() then hdev:scroll(-3) end end },
+        ui.button{ "Play/pause", on_press = function() if connected() then hdev:media("play") end end },
+      },
+      ui.row{
+        ui.field{ id = "macro", grow = 1, placeholder = "macro text (Enter plays it; \\n = Enter)",
+                  on_submit = function(_, t) if t ~= "" then play(t) end end },
+        ui.button{ "Play saved", key = "Ctrl+P", hint = "Ctrl+P", on_press = function()
+          local f = win:find("macro"):text() or ""
+          play(f ~= "" and f or macros[1])
+        end },
+        ui.button{ "Save", on_press = function()
+          local f = win:find("macro"):text() or ""
+          if f ~= "" then table.insert(macros, 1, f) save_macros() s.echo = "Saved macro" end
+        end },
+      },
+      ui.row{
+        ui.text{ s.bind.hosts, style = "small", grow = 1 },
+        ui.button{ "Next host", key = "Ctrl+H", hint = "Ctrl+H", on_press = function()
+          local hs = hdev:hosts() or {}
+          local sel = -1
+          for _, h in ipairs(hs) do if h.selected then sel = h.index end end
+          local nxt = (#hs == 0 or sel + 1 >= #hs) and -1 or sel + 1
+          hdev:select(nxt)
+          s.echo = nxt < 0 and "Any paired host may connect" or ("Typing into host " .. (nxt + 1) .. " only")
+          s.hosts = hosts_text()
+        end },
+      },
     },
   },
 }
