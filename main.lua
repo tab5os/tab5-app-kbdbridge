@@ -7,8 +7,10 @@ local ui     = require "tb.ui"
 local bridge = require "tb.bridge"
 local power  = require "tb.power"
 local timer  = require "tb.timer"
+local fs     = require "tb.fs"
+local usbdev = require "tb.usbdev"      -- M8.4: the USB target (USB-C device mode)
 
-local s = ui.state{ state = "", detail = "", echo = "" }
+local s = ui.state{ state = "", detail = "", echo = "", usb = "", macros = "" }
 local locks = {}
 local echo = {}
 local win
@@ -21,6 +23,78 @@ local function hold(on)
     for _, h in ipairs(locks) do power.unlock(h) end
     locks = {}
   end
+end
+
+-- ---- M8.4: USB target and macros -------------------------------------------------
+-- The USB-C cable makes the Tab5 a USB keyboard (plus media keys). While it is
+-- on, the USB console and audio are off (the shell shows USB-DEV); Stop gives
+-- them back. Macros: data:/macros.txt, one per line "1 = text{Enter}" (digit
+-- 1-9, then the macro: text plus {Enter} {Tab} {Esc} {Ctrl+c} {Cmd+v} {F5}
+-- {wait 200}); Ctrl+digit (outside the typing area) or the palette plays one.
+local usb = { dev = nil }
+local macros = {}
+local MACRO_FILE = "data:/macros.txt"
+local DEFAULT_MACROS = "1 = Hello from Tab5{Enter}\n2 = {Cmd+Space}{wait 300}TextEdit{Enter}\n"
+
+local function load_macros()
+  macros = {}
+  local text = fs.read(MACRO_FILE)
+  if not text then
+    fs.write(MACRO_FILE, DEFAULT_MACROS)
+    text = DEFAULT_MACROS
+  end
+  local names = {}
+  for line in text:gmatch("[^\n]+") do
+    local d, m = line:match("^%s*(%d)%s*=%s*(.-)%s*$")
+    if d and m ~= "" then
+      macros[tonumber(d)] = m
+      names[#names + 1] = "Ctrl+" .. d .. ": " .. (#m > 24 and m:sub(1, 24) .. "..." or m)
+    end
+  end
+  s.macros = #names > 0 and table.concat(names, "  ·  ") or "No macros in data:/macros.txt"
+end
+
+local function usb_refresh()
+  if not usb.dev then
+    s.usb = "USB: off"
+    return
+  end
+  local st = usb.dev:status()
+  if st.mode ~= "device" then
+    usb.dev = nil
+    bridge.usb(false)
+    s.usb = "USB: off (" .. (st.error ~= "" and st.error or "back to the USB console") .. ")"
+    return
+  end
+  s.usb = string.format("USB: %s · keys %d · Caps Lock %s", st.mounted and "typing into the computer" or
+    "waiting for the computer...", st.keys, (usb.dev:leds() & 2) ~= 0 and "on" or "off")
+end
+
+local function usb_toggle()
+  if usb.dev then
+    usb.dev:close()
+    usb.dev = nil
+    bridge.usb(false)
+  else
+    s.usb = "USB: switching..."
+    local dev, err = usbdev.device{ hid = { "keyboard", "consumer" }, cdc = true, name = "Tab5 Keyboard" }
+    if not dev then
+      s.usb = "USB: couldn't start: " .. tostring(err)
+      return
+    end
+    usb.dev = dev
+    bridge.usb(true)
+    win:find("keys"):focus()
+  end
+  usb_refresh()
+end
+
+local function play_macro(n)
+  local m = macros[n]
+  if not m then return end
+  if not usb.dev then s.usb = "USB: start the USB target to play macros"; return end
+  local ok, err = usb.dev:type(m)
+  if not ok then s.usb = "USB: " .. tostring(err) end
 end
 
 local function refresh()
@@ -68,10 +142,13 @@ win = ui.window{ title = "Keyboard Bridge",
       ui.text{ s.bind.detail, style = "small", wrap = true },
       ui.row{
         ui.button{ id = "toggle", "Start", key = "Ctrl+B", hint = "Ctrl+B", on_press = toggle },
+        ui.button{ id = "usb", "USB", key = "Ctrl+U", hint = "Ctrl+U", on_press = usb_toggle },
         ui.button{ "Forget host", on_press = function()
           if ui.confirm("Forget the host?", "The computer has to pair again.") then bridge.forget(); refresh() end
         end },
       },
+      ui.text{ s.bind.usb, wrap = true },
+      ui.text{ s.bind.macros, style = "small", wrap = true },
       ui.text{ "Pair once: on the computer open Bluetooth settings and pick \"Tab5 Keyboard\". "
                .. "Esc twice leaves the typing area; Alt shortcuts stay on the Tab5.", style = "small", wrap = true },
     },
@@ -98,6 +175,11 @@ local function selfcheck()
   local cu, cm = u("c", true)
   if cu ~= 0x06 or cm ~= 1 then bad[#bad + 1] = "Ctrl+c" end
   sc:check("hid_map", #bad == 0, #bad == 0 and (#cases + 1) .. " keys" or ("wrong: " .. table.concat(bad, " ")))
+  -- M8.4: the USB target's composite fits the endpoint budget; macros parse.
+  local fits, n_in = usbdev.check{ hid = { "keyboard", "consumer" }, cdc = true }
+  sc:check("usb_fits", fits, "keyboard+consumer+CDC: " .. n_in .. " IN endpoints")
+  load_macros()
+  sc:check("macros", macros[1] ~= nil, s.macros)
   local was_on = bridge.status().on
   local settings = require "tb.settings"
   local ble_was_on = settings.ble().on
@@ -131,6 +213,14 @@ function on_command(id)
   if id == "selfcheck" then selfcheck() end
 end
 
+-- Macros: palette commands with Ctrl+1..9 (outside the typing area, where
+-- every key goes to the host).
+for d = 1, 9 do
+  win:command{ id = "macro" .. d, title = "Play macro " .. d .. " into the USB host", keys = "Ctrl+" .. d,
+               fn = function() play_macro(d) end }
+end
+load_macros()
+usb_refresh()
 refresh()
-timer.every(1000, refresh)
+timer.every(1000, function() refresh(); usb_refresh() end)
 win:find("toggle"):focus()
