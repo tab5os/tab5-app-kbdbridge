@@ -49,7 +49,9 @@ end
 -- The USB-C cable makes the Tab5 a USB keyboard (plus media keys). While it is
 -- on, the USB console and audio are off (the shell shows USB-DEV); Stop gives
 -- them back.
-local usb = { dev = nil }
+local usb = { dev = nil, lock = nil }
+local pad_sens = { { name = "Slow", k = 0.35 }, { name = "Normal", k = 0.6 }, { name = "Fast", k = 1.0 } }
+local sens_i = 2
 
 -- ---- macros (both targets) -----------------------------------------------------------
 -- data:/macros.txt, one per line "1 = text{Enter}" (digit 1-9, then the macro:
@@ -130,17 +132,22 @@ end
 -- ---- status ----------------------------------------------------------------------------
 
 local function usb_refresh()
+  local ubtn = win and win:find("usb")
   if not usb.dev then
     s.usb = "USB: off"
+    if ubtn then ubtn:set_text("USB") end
     return
   end
   local st = usb.dev:status()
   if st.mode ~= "device" then
     usb.dev = nil
+    if usb.lock then power.unlock(usb.lock); usb.lock = nil end
     bridge.usb(false)
+    if ubtn then ubtn:set_text("USB") end
     s.usb = "USB: off (" .. (st.error ~= "" and st.error or "back to the USB console") .. ")"
     return
   end
+  if ubtn then ubtn:set_text("Stop USB") end
   s.usb = string.format("USB: %s · keys %d · Caps Lock %s", st.mounted and "typing into the computer" or
     "waiting for the computer...", st.keys, (usb.dev:leds() & 2) ~= 0 and "on" or "off")
 end
@@ -185,6 +192,7 @@ local function usb_toggle()
   if usb.dev then
     usb.dev:close()
     usb.dev = nil
+    if usb.lock then power.unlock(usb.lock); usb.lock = nil end
     bridge.usb(false)
   else
     s.usb = "USB: switching..."
@@ -194,6 +202,7 @@ local function usb_toggle()
       return
     end
     usb.dev = dev
+    usb.lock = power.lock("screen")
     bridge.usb(true)
     win:find("keys"):focus()
   end
@@ -211,7 +220,8 @@ end
 local function pad_press(c, x, y)
   if not ble_connected() then s.echo = "Pointer: no Bluetooth host connected" return end
   local w, h = c:size()
-  hdev:move(math.floor((x - w / 2) * 0.6), math.floor((y - h / 2) * 0.6))
+  local k = pad_sens[sens_i].k
+  hdev:move(math.floor((x - w / 2) * k), math.floor((y - h / 2) * k))
 end
 
 local function pad_draw(c, w, h)
@@ -219,7 +229,13 @@ local function pad_draw(c, w, h)
   c:rect(1, 1, w - 2, h - 2, "border", 1, 8)
   c:line(w / 2 - 10, h / 2, w / 2 + 10, h / 2, "dim", 1)
   c:line(w / 2, h / 2 - 10, w / 2, h / 2 + 10, "dim", 1)
-  c:text(w / 2, 12, "Tap to move the pointer", "dim", "small", "ct")
+  c:text(w / 2, 12, "Tap to move pointer (" .. pad_sens[sens_i].name .. ")", "dim", "small", "ct")
+end
+
+local function send_media(usb_code, ble_name)
+  if usb.dev then usb.dev:consumer(usb_code)
+  elseif ble_connected() then hdev:media(ble_name)
+  else s.echo = "Media: no host connected" end
 end
 
 local function hid(fn) return function() if ble_connected() then fn() end end end
@@ -251,12 +267,21 @@ win = ui.window{ title = "Keyboard Bridge",
       ui.canvas{ id = "pad", height = 30, on_draw = pad_draw, on_press = pad_press },
       ui.row{
         ui.button{ "Click", on_press = hid(function() hdev:click("left") end) },
-        ui.button{ "Right click", on_press = hid(function() hdev:click("right") end) },
-        ui.button{ "Scroll up", on_press = hid(function() hdev:scroll(3) end) },
-        ui.button{ "Scroll down", on_press = hid(function() hdev:scroll(-3) end) },
-        ui.button{ "Play/pause", on_press = function()
-          if usb.dev then usb.dev:consumer(0xCD) elseif ble_connected() then hdev:media("play") end
+        ui.button{ "Right", on_press = hid(function() hdev:click("right") end) },
+        ui.button{ "Scr+", on_press = hid(function() hdev:scroll(3) end) },
+        ui.button{ "Scr-", on_press = hid(function() hdev:scroll(-3) end) },
+        ui.button{ "Sens", on_press = function()
+          sens_i = sens_i % #pad_sens + 1
+          win:find("pad"):redraw()
         end },
+      },
+      ui.row{
+        ui.button{ "Prev", on_press = function() send_media(0xB6, "prev") end },
+        ui.button{ "Play/Pause", on_press = function() send_media(0xCD, "play") end },
+        ui.button{ "Next", on_press = function() send_media(0xB5, "next") end },
+        ui.button{ "Vol-", on_press = function() send_media(0xEA, "vol_down") end },
+        ui.button{ "Vol+", on_press = function() send_media(0xE9, "vol_up") end },
+        ui.button{ "Mute", on_press = function() send_media(0xE2, "mute") end },
       },
       ui.row{
         ui.field{ id = "macro", grow = 1, placeholder = "macro text (Enter plays it; {Enter}, {Ctrl+c}, {wait 200})",
