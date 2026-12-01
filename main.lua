@@ -7,6 +7,7 @@
 -- the pointer, media keys and host switching) and USB-C (Ctrl+U; tb.usbdev).
 -- One macro list for both (data:/macros.txt), played into whichever is live.
 local ui     = require "tb.ui"
+local apps   = require "tb.apps"
 local bridge = require "tb.bridge"
 local power  = require "tb.power"
 local timer  = require "tb.timer"
@@ -14,7 +15,12 @@ local fs     = require "tb.fs"
 local ble    = require "tb.ble"         -- M8: pointer, media keys, hosts (the bridge's HID device)
 local usbdev = require "tb.usbdev"      -- M8.4: the USB target (USB-C device mode)
 
-local s = ui.state{ state = "", detail = "", echo = "", usb = "", macros = "", hosts = "" }
+local s = ui.state{ state = "", short = "", detail = "", echo = "", usb = "", macros = "", hosts = "" }
+
+-- Set a state value only when it changed (every set repaints the bound widgets).
+local function set(k, v)
+  if s[k] ~= v then s[k] = v end
+end
 local locks = {}
 local echo = {}
 local win
@@ -39,10 +45,10 @@ local function hosts_text()
   if #hs == 0 then return "Hosts: none paired yet" end
   local t = {}
   for _, h in ipairs(hs) do
-    t[#t + 1] = string.format("%d %s%s%s", h.index + 1, h.addr, h.connected and " (connected)" or "",
-                              h.selected and " *" or "")
+    t[#t + 1] = string.format("%d  %s%s%s", h.index + 1, h.addr, h.connected and " · connected" or "",
+                              h.selected and " · only this one" or "")
   end
-  return "Hosts: " .. table.concat(t, ", ")
+  return "Hosts:\n" .. table.concat(t, "\n")
 end
 
 -- ---- USB target (M8.4) -------------------------------------------------------------
@@ -74,10 +80,10 @@ local function load_macros()
     local d, m = line:match("^%s*(%d)%s*=%s*(.-)%s*$")
     if d and m ~= "" then
       macros[tonumber(d)] = m
-      names[#names + 1] = "Ctrl+" .. d .. ": " .. (#m > 24 and m:sub(1, 24) .. "..." or m)
+      names[#names + 1] = "Ctrl+" .. d .. "  " .. (#m > 28 and m:sub(1, 28) .. "…" or m)
     end
   end
-  s.macros = #names > 0 and table.concat(names, "  ·  ") or "No macros in data:/macros.txt"
+  set("macros", #names > 0 and ("Macros:\n" .. table.concat(names, "\n")) or "No macros yet: type one below, then Save")
 end
 
 local function save_macro(text)
@@ -125,17 +131,26 @@ local function play(m)
     local ok, err = hdev:macro(ble_steps(m))
     s.echo = ok and ("Playing into Bluetooth: " .. m) or ("Macro: " .. tostring(err))
   else
-    s.echo = "Macro: no host connected (start USB with Ctrl+U or pair over Bluetooth)"
+    s.echo = "Macro: no host connected (pair over Bluetooth, or Ctrl+U for USB)"
   end
 end
 
 -- ---- status ----------------------------------------------------------------------------
 
+local usb_label
+local function usb_button(text)
+  if text == usb_label or not win then return end
+  usb_label = text
+  for _, id in ipairs({ "usb", "usb2" }) do
+    local b = win:find(id)
+    if b then b:set_text(text) end
+  end
+end
+
 local function usb_refresh()
-  local ubtn = win and win:find("usb")
   if not usb.dev then
-    s.usb = "USB: off"
-    if ubtn then ubtn:set_text("USB") end
+    if not s.usb:match("^USB%-C: off %(") then set("usb", "USB-C: off") end
+    usb_button("USB")
     return
   end
   local st = usb.dev:status()
@@ -143,33 +158,44 @@ local function usb_refresh()
     usb.dev = nil
     if usb.lock then power.unlock(usb.lock); usb.lock = nil end
     bridge.usb(false)
-    if ubtn then ubtn:set_text("USB") end
-    s.usb = "USB: off (" .. (st.error ~= "" and st.error or "back to the USB console") .. ")"
+    usb_button("USB")
+    set("usb", "USB-C: off (" .. (st.error ~= "" and st.error or "back to the USB console") .. ")")
     return
   end
-  if ubtn then ubtn:set_text("Stop USB") end
-  s.usb = string.format("USB: %s · keys %d · Caps Lock %s", st.mounted and "typing into the computer" or
-    "waiting for the computer...", st.keys, (usb.dev:leds() & 2) ~= 0 and "on" or "off")
+  usb_button("Stop USB")
+  set("usb", string.format("USB-C: %s · %d key%s%s", st.mounted and "typing into the computer" or
+    "waiting for the computer…", st.keys, st.keys == 1 and "" or "s", (usb.dev:leds() & 2) ~= 0 and " · Caps Lock" or ""))
 end
 
+local toggle_label
 local function refresh()
   local b = bridge.status()
-  local st
-  if not b.on then st = "Off"
-  elseif b.connected and b.encrypted then st = "Typing into " .. (b.peer ~= "" and b.peer or "the host")
-  elseif b.connected then st = "Pairing with " .. b.peer .. "..."
-  elseif b.advertising then st = "Waiting: pair \"Tab5 Keyboard\" in the computer's Bluetooth settings"
-  elseif not b.ble then st = "Starting Bluetooth..."
-  else st = "Starting..." end
-  s.state = st
-  s.detail = string.format("Keys sent %d · reports %d · dropped %d%s%s", b.keys, b.reports, b.dropped,
-    b.boot_protocol and " · boot protocol" or "", (b.leds & 2) ~= 0 and " · Caps Lock on the host" or "")
-  win:find("toggle"):set_text(b.on and "Stop" or "Start")
+  local st, short
+  if not b.on then st, short = "Off — Ctrl+B pairs over Bluetooth, Ctrl+U types over the USB-C cable", "Off"
+  elseif b.connected and b.encrypted then
+    st = "Typing into " .. (b.peer ~= "" and b.peer or "the host")
+    short = "Typing: Bluetooth"
+  elseif b.connected then st, short = "Pairing with " .. b.peer .. "…", "Pairing…"
+  elseif b.advertising then st, short = "Waiting: pick \"Tab5 Keyboard\" in the computer's Bluetooth settings", "Waiting for a host"
+  elseif not b.ble then st, short = "Starting Bluetooth…", "Starting…"
+  else st, short = "Starting…", "Starting…" end
+  if usb.dev then short = "Typing: USB-C" end
+  set("state", st)
+  set("short", short)
+  set("detail", string.format("%d key%s · %d reports · %d dropped%s%s", b.keys, b.keys == 1 and "" or "s", b.reports, b.dropped,
+    b.boot_protocol and " · boot protocol" or "", (b.leds & 2) ~= 0 and " · Caps Lock" or ""))
+  local label = b.on and "Stop" or "Start"
+  if label ~= toggle_label then
+    toggle_label = label
+    win:find("toggle"):set_text(label)
+    local t2 = win:find("toggle2")
+    if t2 then t2:set_text(label) end
+  end
   if b.on then
     local ok, t = pcall(hosts_text)
-    if ok then s.hosts = t end
+    if ok then set("hosts", t) end
   else
-    s.hosts = ""
+    set("hosts", "")
   end
   return b
 end
@@ -195,10 +221,10 @@ local function usb_toggle()
     if usb.lock then power.unlock(usb.lock); usb.lock = nil end
     bridge.usb(false)
   else
-    s.usb = "USB: switching..."
+    set("usb", "USB-C: switching…")
     local dev, err = usbdev.device{ hid = { "keyboard", "consumer" }, cdc = true, name = "Tab5 Keyboard" }
     if not dev then
-      s.usb = "USB: couldn't start: " .. tostring(err)
+      set("usb", "USB-C: couldn't start: " .. tostring(err))
       return
     end
     usb.dev = dev
@@ -218,7 +244,7 @@ end
 
 -- Tap-pad: a tap moves the pointer toward the tap; farther from the centre moves farther.
 local function pad_press(c, x, y)
-  if not ble_connected() then s.echo = "Pointer: no Bluetooth host connected" return end
+  if not ble_connected() then s.echo = "Pointer: pair a Bluetooth host first" return end
   local w, h = c:size()
   local k = pad_sens[sens_i].k
   hdev:move(math.floor((x - w / 2) * k), math.floor((y - h / 2) * k))
@@ -229,21 +255,58 @@ local function pad_draw(c, w, h)
   c:rect(1, 1, w - 2, h - 2, "border", 1, 8)
   c:line(w / 2 - 10, h / 2, w / 2 + 10, h / 2, "dim", 1)
   c:line(w / 2, h / 2 - 10, w / 2, h / 2 + 10, "dim", 1)
-  c:text(w / 2, 12, "Tap to move pointer (" .. pad_sens[sens_i].name .. ")", "dim", "small", "ct")
+  c:text(w / 2, 12, "Tap to move the pointer · " .. pad_sens[sens_i].name, "dim", "small", "ct")
 end
 
-local function send_media(usb_code, ble_name)
-  if usb.dev then usb.dev:consumer(usb_code)
-  elseif ble_connected() then hdev:media(ble_name)
-  else s.echo = "Media: no host connected" end
+-- A consumer-page usage (0xCD play/pause, 0xE9 volume up...) into whichever host is live.
+local function send_media(code)
+  if usb.dev then usb.dev:consumer(code)
+  elseif ble_connected() then hdev:media(code)
+  else s.echo = "Media keys: no host connected" end
 end
 
-local function hid(fn) return function() if ble_connected() then fn() end end end
+local function hid(fn)
+  return function()
+    if ble_connected() then fn() else s.echo = "Pointer: pair a Bluetooth host first" end
+  end
+end
+
+local function next_host()
+  if not bridge.status().on then s.echo = "Start Bluetooth first (Ctrl+B)" return end
+  local hs = hdev:hosts() or {}
+  local sel = -1
+  for _, h in ipairs(hs) do if h.selected then sel = h.index end end
+  local nxt = (#hs == 0 or sel + 1 >= #hs) and -1 or sel + 1
+  hdev:select(nxt)
+  s.echo = #hs == 0 and "No paired hosts yet" or nxt < 0 and "Any paired host may connect"
+           or ("Typing into host " .. (nxt + 1) .. " only")
+  set("hosts", hosts_text())
+end
+
+local function save_field()
+  local f = win:find("macro"):text() or ""
+  if f == "" then s.echo = "Type a macro in the field first" return end
+  local d = save_macro(f)
+  s.echo = d and ("Saved as Ctrl+" .. d) or "Macro slots 1-9 are full (Edit macros in the palette)"
+end
 
 load_macros()
 
+local compact = false
+
 win = ui.window{ title = "Keyboard Bridge",
-  ui.split{ ratio = 0.36,
+  on_resize = function(_, w)
+    local c = w > 0 and w < 900               -- the status column needs ~440 px beside the typing area
+    if c == compact then return end
+    compact = c
+    -- Narrow: the status column hides; a one-line status with Start / USB tops the typing area.
+    win:find("split").left:hide(c)
+    win:find("chead"):hide(not c)
+    win:find("pad"):hide(c)
+    win:find("ptr"):hide(c)
+    win:find("save"):hide(c)
+  end,
+  ui.split{ id = "split", ratio = 0.37,
     ui.column{ grow = 1,
       ui.text{ "Keyboard Bridge", style = "title" },
       ui.text{ s.bind.state, wrap = true },
@@ -251,67 +314,62 @@ win = ui.window{ title = "Keyboard Bridge",
       ui.row{
         ui.button{ id = "toggle", "Start", key = "Ctrl+B", hint = "Ctrl+B", on_press = toggle },
         ui.button{ id = "usb", "USB", key = "Ctrl+U", hint = "Ctrl+U", on_press = usb_toggle },
-        ui.button{ "Forget host", on_press = function()
-          if ui.confirm("Forget the host?", "The computer has to pair again.") then bridge.forget(); refresh() end
-        end },
       },
-      ui.text{ s.bind.usb, wrap = true },
+      ui.text{ s.bind.usb, style = "small", wrap = true },
+      ui.text{ s.bind.hosts, style = "small", wrap = true },
       ui.text{ s.bind.macros, style = "small", wrap = true },
-      ui.text{ "Pair once: on the computer open Bluetooth settings and pick \"Tab5 Keyboard\", or press USB "
-               .. "with the USB-C cable in a computer. Esc twice leaves the typing area; Alt shortcuts stay on "
-               .. "the Tab5.", style = "small", wrap = true },
+      ui.text{ "Esc twice leaves the typing area; Alt shortcuts stay on the Tab5.", style = "small", wrap = true },
     },
     ui.column{ grow = 1,
-      ui.keys{ id = "keys", "Typing area: keys typed here go to the connected computer", grow = 1, on_key = on_key },
+      ui.row{ id = "chead", hidden = true,
+        ui.text{ s.bind.short, grow = 1 },
+        ui.button{ id = "toggle2", "Start", on_press = toggle },
+        ui.button{ id = "usb2", "USB", on_press = usb_toggle },
+      },
+      ui.keys{ id = "keys", "Type here to send keys", grow = 1, on_key = on_key },
       ui.text{ s.bind.echo, style = "small", wrap = true },
-      ui.canvas{ id = "pad", height = 30, on_draw = pad_draw, on_press = pad_press },
-      ui.row{
+      ui.canvas{ id = "pad", height = 26, on_draw = pad_draw, on_press = pad_press },
+      ui.row{ id = "ptr",
         ui.button{ "Click", on_press = hid(function() hdev:click("left") end) },
-        ui.button{ "Right", on_press = hid(function() hdev:click("right") end) },
-        ui.button{ "Scr+", on_press = hid(function() hdev:scroll(3) end) },
-        ui.button{ "Scr-", on_press = hid(function() hdev:scroll(-3) end) },
-        ui.button{ "Sens", on_press = function()
-          sens_i = sens_i % #pad_sens + 1
-          win:find("pad"):redraw()
-        end },
+        ui.button{ "Right-click", on_press = hid(function() hdev:click("right") end) },
+        ui.button{ "Scroll up", on_press = hid(function() hdev:scroll(3) end) },
+        ui.button{ "Scroll down", on_press = hid(function() hdev:scroll(-3) end) },
       },
       ui.row{
-        ui.button{ "Prev", on_press = function() send_media(0xB6, "prev") end },
-        ui.button{ "Play/Pause", on_press = function() send_media(0xCD, "play") end },
-        ui.button{ "Next", on_press = function() send_media(0xB5, "next") end },
-        ui.button{ "Vol-", on_press = function() send_media(0xEA, "vol_down") end },
-        ui.button{ "Vol+", on_press = function() send_media(0xE9, "vol_up") end },
-        ui.button{ "Mute", on_press = function() send_media(0xE2, "mute") end },
+        ui.button{ "Prev", on_press = function() send_media(0xB6) end },
+        ui.button{ "Play/Pause", on_press = function() send_media(0xCD) end },
+        ui.button{ "Next", on_press = function() send_media(0xB5) end },
+        ui.button{ "Vol -", on_press = function() send_media(0xEA) end },
+        ui.button{ "Vol +", on_press = function() send_media(0xE9) end },
       },
       ui.row{
-        ui.field{ id = "macro", grow = 1, placeholder = "macro text (Enter plays it; {Enter}, {Ctrl+c}, {wait 200})",
+        ui.field{ id = "macro", grow = 1, placeholder = "Macro: text, {Enter}, {Ctrl+c}, {wait 200}",
                   on_submit = function(_, t) if t ~= "" then play(t) end end },
         ui.button{ "Play", key = "Ctrl+P", hint = "Ctrl+P", on_press = function()
           local f = win:find("macro"):text() or ""
           play(f ~= "" and f or macros[1])
         end },
-        ui.button{ "Save", on_press = function()
-          local f = win:find("macro"):text() or ""
-          if f == "" then return end
-          local d = save_macro(f)
-          s.echo = d and ("Saved as Ctrl+" .. d) or "Macro slots 1-9 are full (edit data:/macros.txt)"
-        end },
-      },
-      ui.row{
-        ui.text{ s.bind.hosts, style = "small", grow = 1 },
-        ui.button{ "Next host", key = "Ctrl+H", hint = "Ctrl+H", on_press = function()
-          local hs = hdev:hosts() or {}
-          local sel = -1
-          for _, h in ipairs(hs) do if h.selected then sel = h.index end end
-          local nxt = (#hs == 0 or sel + 1 >= #hs) and -1 or sel + 1
-          hdev:select(nxt)
-          s.echo = nxt < 0 and "Any paired host may connect" or ("Typing into host " .. (nxt + 1) .. " only")
-          s.hosts = hosts_text()
-        end },
+        ui.button{ id = "save", "Save", on_press = save_field },
       },
     },
   },
 }
+
+win:command{ id = "next_host", title = "Next paired host", keys = "Ctrl+H", fn = next_host }
+win:command{ id = "forget", title = "Forget the paired host…", fn = function()
+  if ui.confirm("Forget the host?", "The computer has to pair again.") then bridge.forget(); refresh() end
+end }
+win:command{ id = "mute", title = "Mute", fn = function() send_media(0xE2) end }
+win:command{ id = "speed", title = "Pointer speed: slow / normal / fast", fn = function()
+  sens_i = sens_i % #pad_sens + 1
+  win:find("pad"):redraw()
+  s.echo = "Pointer speed: " .. pad_sens[sens_i].name
+end }
+win:command{ id = "save_macro", title = "Save the field as a macro", fn = save_field }
+win:command{ id = "edit_macros", title = "Edit macros (data:/macros.txt)", keys = "Ctrl+E", fn = function()
+  local ok, err = apps.open(MACRO_FILE)
+  if not ok and err ~= "cancelled" then s.echo = "Edit macros: " .. tostring(err) end
+end }
 
 local function selfcheck()
   local sc = require("tb.selfcheck").new()
@@ -380,7 +438,21 @@ for d = 1, 9 do
   win:command{ id = "macro" .. d, title = "Play macro " .. d .. " into the connected host", keys = "Ctrl+" .. d,
                fn = function() play(macros[d]) end }
 end
+-- Status refresh once a second while on screen; the bridge itself runs in the system.
+local tick
+local function start_tick()
+  if not tick then tick = timer.every(1000, function() refresh(); usb_refresh() end) end
+end
+function on_suspend()
+  if tick then timer.cancel(tick) tick = nil end
+end
+function on_resume()
+  load_macros()                 -- macros.txt may have been edited meanwhile
+  refresh(); usb_refresh()
+  start_tick()
+end
+
 usb_refresh()
 refresh()
-timer.every(1000, function() refresh(); usb_refresh() end)
+start_tick()
 win:find("toggle"):focus()
