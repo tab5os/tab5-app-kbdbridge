@@ -131,7 +131,7 @@ local function play(m)
     local ok, err = hdev:macro(ble_steps(m))
     s.echo = ok and ("Playing into Bluetooth: " .. m) or ("Macro: " .. tostring(err))
   else
-    s.echo = "Macro: no host connected (pair over Bluetooth, or Ctrl+U for USB)"
+    s.echo = "No host connected"
   end
 end
 
@@ -171,7 +171,7 @@ local toggle_label
 local function refresh()
   local b = bridge.status()
   local st, short
-  if not b.on then st, short = "Off — Ctrl+B pairs over Bluetooth, Ctrl+U types over the USB-C cable", "Off"
+  if not b.on then st, short = "Off", "Off"
   elseif b.connected and b.encrypted then
     st = "Typing into " .. (b.peer ~= "" and b.peer or "the host")
     short = "Typing: Bluetooth"
@@ -252,10 +252,10 @@ end
 
 local function pad_draw(c, w, h)
   c:clear("surface")
-  c:rect(1, 1, w - 2, h - 2, "border", 1, 8)
+  c:rect(1, 1, w - 2, h - 2, "border", 1, 4)
   c:line(w / 2 - 10, h / 2, w / 2 + 10, h / 2, "dim", 1)
   c:line(w / 2, h / 2 - 10, w / 2, h / 2 + 10, "dim", 1)
-  c:text(w / 2, 12, "Tap to move the pointer · " .. pad_sens[sens_i].name, "dim", "small", "ct")
+  c:text(w / 2, 12, pad_sens[sens_i].name, "dim", "small", "ct")
 end
 
 -- A consumer-page usage (0xCD play/pause, 0xE9 volume up...) into whichever host is live.
@@ -272,7 +272,7 @@ local function hid(fn)
 end
 
 local function next_host()
-  if not bridge.status().on then s.echo = "Start Bluetooth first (Ctrl+B)" return end
+  if not bridge.status().on then s.echo = "Bluetooth off" return end
   local hs = hdev:hosts() or {}
   local sel = -1
   for _, h in ipairs(hs) do if h.selected then sel = h.index end end
@@ -318,7 +318,6 @@ win = ui.window{ title = "Keyboard Bridge",
       ui.text{ s.bind.usb, style = "small", wrap = true },
       ui.text{ s.bind.hosts, style = "small", wrap = true },
       ui.text{ s.bind.macros, style = "small", wrap = true },
-      ui.text{ "Esc twice leaves the typing area; Alt shortcuts stay on the Tab5.", style = "small", wrap = true },
     },
     ui.column{ grow = 1,
       ui.row{ id = "chead", hidden = true,
@@ -326,30 +325,30 @@ win = ui.window{ title = "Keyboard Bridge",
         ui.button{ id = "toggle2", "Start", on_press = toggle },
         ui.button{ id = "usb2", "USB", on_press = usb_toggle },
       },
-      ui.keys{ id = "keys", "Type here to send keys", grow = 1, on_key = on_key },
+      ui.keys{ id = "keys", "Type here to send keys to the host  ·  Esc twice leaves", grow = 1, on_key = on_key },
       ui.text{ s.bind.echo, style = "small", wrap = true },
       ui.canvas{ id = "pad", height = 26, on_draw = pad_draw, on_press = pad_press },
       ui.row{ id = "ptr",
-        ui.button{ "Click", on_press = hid(function() hdev:click("left") end) },
-        ui.button{ "Right-click", on_press = hid(function() hdev:click("right") end) },
-        ui.button{ "Scroll up", on_press = hid(function() hdev:scroll(3) end) },
-        ui.button{ "Scroll down", on_press = hid(function() hdev:scroll(-3) end) },
+        ui.button{ ui.icon.mouse .. " L", on_press = hid(function() hdev:click("left") end) },
+        ui.button{ ui.icon.mouse .. " R", on_press = hid(function() hdev:click("right") end) },
+        ui.button{ ui.icon.arrow_up, on_press = hid(function() hdev:scroll(3) end) },
+        ui.button{ ui.icon.arrow_down, on_press = hid(function() hdev:scroll(-3) end) },
       },
       ui.row{
-        ui.button{ "Prev", on_press = function() send_media(0xB6) end },
-        ui.button{ "Play/Pause", on_press = function() send_media(0xCD) end },
-        ui.button{ "Next", on_press = function() send_media(0xB5) end },
-        ui.button{ "Vol -", on_press = function() send_media(0xEA) end },
-        ui.button{ "Vol +", on_press = function() send_media(0xE9) end },
+        ui.button{ ui.icon.prev, on_press = function() send_media(0xB6) end },
+        ui.button{ ui.icon.play .. " " .. ui.icon.pause, on_press = function() send_media(0xCD) end },
+        ui.button{ ui.icon.next, on_press = function() send_media(0xB5) end },
+        ui.button{ ui.icon.vol_down, on_press = function() send_media(0xEA) end },
+        ui.button{ ui.icon.vol_up, on_press = function() send_media(0xE9) end },
       },
       ui.row{
         ui.field{ id = "macro", grow = 1, placeholder = "Macro: text, {Enter}, {Ctrl+c}, {wait 200}",
                   on_submit = function(_, t) if t ~= "" then play(t) end end },
-        ui.button{ "Play", key = "Ctrl+P", hint = "Ctrl+P", on_press = function()
+        ui.button{ ui.icon.play, key = "Ctrl+P", hint = "Ctrl+P", on_press = function()
           local f = win:find("macro"):text() or ""
           play(f ~= "" and f or macros[1])
         end },
-        ui.button{ id = "save", "Save", on_press = save_field },
+        ui.button{ id = "save", ui.icon.save, on_press = save_field },
       },
     },
   },
